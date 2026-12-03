@@ -1,54 +1,78 @@
-// risk.ts — position staging for the xStocks race bot.
-//
-// The bot rides a breakout in two halves and leaves it in two halves.
-// That is the whole risk plan, and it is what keeps the trade count above
-// the race's 20-trade bar without churning on noise:
-//
-//   stage 0 (flat)    -> a new 90-bar high buys the first half, a quarter
-//                        of equity. No other entry exists: the bot never
-//                        chases a tape that is merely drifting.
-//   stage 1 (half)    -> if the breakout follows through, +0.5% above the
-//                        entry within 120 bars, the second half is bought
-//                        (another quarter of equity, so a full position is
-//                        half of equity, the harness cap). If instead the
-//                        price breaks down through the 90-bar low, or trails
-//                        1.5% off its peak since entry, the whole half is
-//                        sold: the breakout failed, and the loss is small.
-//   stage 2 (full)    -> a 1.5% trail off the peak sells half the position
-//                        and banks part of the run. A breakdown through the
-//                        90-bar low sells everything.
-//   stage 3 (half left) -> the rest is sold on a deeper 3% trail off the
-//                        peak, or on a breakdown through the 90-bar low.
-//                        If the price recovers all the way back to its
-//                        peak, the stage re-arms to full, so a shakeout
-//                        that immediately reverses does not strand the bot
-//                        in cash while the trend resumes.
-//
-// The bot is long-only and unleveraged, never more than half its equity in
-// one symbol. Every threshold is a round number, and the structure —
-// pyramid the winners, scale out of the losers — is the same on any
-// 24-hour window, not a shape fitted to one day's tape.
+// Four Winds — position sizing and order guards for the make.fun stocks race.
+// Amounts are micro-USDC (quote units) unless a name says otherwise; quantities
+// are raw token units. Nothing here reads the clock, the network or the env.
 
-export const FIRST_HALF_WEIGHT = 0.25; // fraction of equity, first buy
-export const SECOND_HALF_WEIGHT = 0.25; // fraction of equity, pyramid buy
-export const PYRAMID_TRIGGER = 0.005; // +0.5% above entry to add the 2nd half
-export const PYRAMID_WINDOW_BARS = 120; // pyramid only within 120 bars of entry
-export const TRAIL_FIRST = 0.015; // 1.5% below peak: trim half / exit stage 1
-export const TRAIL_FINAL = 0.03; // 3.0% below peak: exit the rest (stage 3)
-export const REARM_FRACTION = 0.999; // recover to 99.9% of peak: re-arm to stage 2
+export const MAX_SLIPPAGE_BPS = 500;
+export const HALF_WEIGHT_BPS = 2500;
+export const FULL_WEIGHT_BPS = 5000;
+export const MIN_NOTIONAL_UNITS = 1_000_000n;
+export const MAX_ORDERS_PER_REPLY = 16;
 
-/** One symbol's staging state, kept by the bot (not the harness). */
-export interface StagedPosition {
-  /** 0 flat, 1 first half held, 2 full, 3 second half sold. */
-  stage: 0 | 1 | 2 | 3;
-  /** Close at which the first half was bought (USDC). */
-  entry: number;
-  /** Bar seq at which the first half was bought. */
-  entryBar: number;
-  /** Best close seen since entry (USDC). */
-  peak: number;
+/** Notional for a position of `weightBps` of `equityUnits`. */
+export function targetNotional(equityUnits: bigint, weightBps: number): bigint {
+  if (equityUnits <= 0n) return 0n;
+  return (equityUnits * BigInt(weightBps)) / 10_000n;
 }
 
-export function freshStaged(): StagedPosition {
-  return { stage: 0, entry: 0, entryBar: -1, peak: 0 };
+/** How much to buy to reach `targetWeightBps`, capped by the cash left. */
+export function buySize(
+  equityUnits: bigint,
+  heldValueUnits: bigint,
+  targetWeightBps: number,
+  cashLeftUnits: bigint,
+): bigint {
+  const target = targetNotional(equityUnits, targetWeightBps);
+  if (target <= heldValueUnits) return 0n;
+  const wanted = target - heldValueUnits;
+  if (wanted <= 0n) return 0n;
+  return wanted <= cashLeftUnits ? wanted : cashLeftUnits;
+}
+
+/** True when a buy of this size is worth sending. */
+export function buyIsWorthIt(notionalUnits: bigint): boolean {
+  return notionalUnits >= MIN_NOTIONAL_UNITS;
+}
+
+/** Quantity to sell for half a position; a one-unit position sells whole. */
+export function halfSellQty(qty: bigint): { qty: bigint; empties: boolean } {
+  if (qty <= 1n) return { qty, empties: true };
+  return { qty: qty / 2n, empties: false };
+}
+
+/** Cash a reply may still spend on buys; sells never add to it. */
+export class ReplyBudget {
+  private remaining: bigint;
+
+  constructor(cashQuoteUnits: bigint) {
+    this.remaining = cashQuoteUnits > 0n ? cashQuoteUnits : 0n;
+  }
+
+  get left(): bigint {
+    return this.remaining;
+  }
+
+  /**
+   * Reserve up to `notional` for a buy and return what was reserved. A caller
+   * that decides against the buy must not call this: reservations never refund.
+   */
+  reserve(notional: bigint): bigint {
+    const spend = notional <= this.remaining ? notional : this.remaining;
+    if (spend > 0n) this.remaining -= spend;
+    return spend;
+  }
+}
+
+/** True when a sell of `valueUnits` is worth sending, unless it empties the spot. */
+export function sellIsWorthIt(valueUnits: bigint, empties: boolean): boolean {
+  return empties || valueUnits >= MIN_NOTIONAL_UNITS;
+}
+
+/** Room left under a weight cap, in micro-USDC; never below zero. */
+export function weightRoomUnits(
+  equityUnits: bigint,
+  heldValueUnits: bigint,
+  capWeightBps: number,
+): bigint {
+  const room = targetNotional(equityUnits, capWeightBps) - heldValueUnits;
+  return room > 0n ? room : 0n;
 }
